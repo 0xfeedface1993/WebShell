@@ -416,6 +416,25 @@ public struct DownloadResolver: Sendable {
         accountID: String? = nil,
         variables: [String: RuntimeValue] = [:]
     ) async throws -> AuthSession {
+        try await authenticate(hostURL: hostURL, accountID: accountID, variables: variables, validation: nil)
+    }
+
+    /// 验证本次捕获的认证协议；旧入口的默认行为及完整签名保持不变。
+    public func authenticate(
+        hostURL: URL,
+        accountID: String? = nil,
+        variables: [String: RuntimeValue] = [:],
+        validating validation: @escaping AuthenticationExecutionValidator
+    ) async throws -> AuthSession {
+        try await authenticate(hostURL: hostURL, accountID: accountID, variables: variables, validation: validation)
+    }
+
+    private func authenticate(
+        hostURL: URL,
+        accountID: String?,
+        variables: [String: RuntimeValue],
+        validation: AuthenticationExecutionValidator?
+    ) async throws -> AuthSession {
         guard let compiledBundle = await catalog.currentCompiledBundle() else {
             throw RuleEngineError.missingActiveBundle
         }
@@ -453,8 +472,19 @@ public struct DownloadResolver: Sendable {
             providerFamily: provider.rule.providerFamily,
             accountID: resolvedAccountID
         )
-        let existingSession = await authSessionStore.session(for: sessionKey)
         let maxAttempts = maxAuthenticationAttempts(for: provider)
+        if let validation, let workflow = provider.authWorkflow {
+            try await validation(AuthenticationExecutionDescriptor(
+                snapshot: compiledBundle.snapshot,
+                provider: provider.rule,
+                workflow: workflow,
+                sessionKey: sessionKey,
+                sourceURL: hostURL,
+                maximumAuthenticationAttempts: maxAttempts
+            ))
+            try Task.checkCancellation()
+        }
+        let existingSession = await authSessionStore.session(for: sessionKey)
 
         let result = try await authenticateWithCaptchaRetry(
             provider: provider,
@@ -611,6 +641,14 @@ public struct DownloadResolver: Sendable {
     }
 
     public func resolve(_ request: DownloadResolveRequest) async throws -> ResolvedDownloadRequest {
+        try await resolve(request, authentication: .automatic)
+    }
+
+    /// external 模式只返回认证需要，不认证、不失效或发布过期轮次的会话。
+    public func resolve(
+        _ request: DownloadResolveRequest,
+        authentication behavior: ImplicitAuthenticationBehavior
+    ) async throws -> ResolvedDownloadRequest {
         guard let compiledBundle = await catalog.currentCompiledBundle() else {
             throw RuleEngineError.missingActiveBundle
         }
@@ -625,6 +663,11 @@ public struct DownloadResolver: Sendable {
         var authAttempts = 0
 
         if provider.rule.authPolicy?.requiresAuthentication == true && session == nil {
+            if case .externalAuthenticationRequired = behavior {
+                throw ExternalAuthenticationRequired(
+                    sessionKey: sessionKey, providerID: provider.rule.id, reason: .missingSession
+                )
+            }
             let authResult = try await authenticateWithCaptchaRetry(
                 provider: provider,
                 request: request,
@@ -640,6 +683,12 @@ public struct DownloadResolver: Sendable {
         while true {
             try Task.checkCancellation()
             let run = try await runDownloadWorkflow(provider: provider, request: request, sessionKey: sessionKey, authSession: session)
+            // 必须先拒绝过期轮次，不能先 store(refreshedSession) 再拒绝认证。
+            if case .externalAuthenticationRequired = behavior, run.authExpired {
+                throw ExternalAuthenticationRequired(
+                    sessionKey: sessionKey, providerID: provider.rule.id, reason: .expiredSession
+                )
+            }
             if let refreshedSession = run.authSession, !refreshedSession.isEmpty {
                 await authSessionStore.store(refreshedSession)
                 session = refreshedSession
